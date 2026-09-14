@@ -19,6 +19,7 @@
 /Users/*/Library/DuetExpertCenter
 /Users/*/Library/Containers/com.apple.Maps
 /Users/*/Library/Containers/com.apple.findmy.FindMyWidgetItems
+/Users/*/Library/Mail
 
 # The following directories contains iCloud documents. The iCloud documents cannot be read from snapshots.
 /Users/*/Library/Mobile Documents
