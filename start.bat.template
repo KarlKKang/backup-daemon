@@ -10,6 +10,7 @@ set "RESTIC_HOST="
 set "RESTIC_EXEC="
 
 set GOMAXPROCS=2
+set GOGC=20
 
 cd /d C:\
 CALL "%~dp0\.venv\Scripts\activate.bat"
