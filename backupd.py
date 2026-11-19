@@ -273,6 +273,7 @@ def lock_process(lock_file_path: str) -> None:
             "Lock file exists but no running process found, removing the lock file.",
             sys.stderr,
         )
+        subprocess.run_command([RESTIC_EXEC, "unlock", "-q"])
         os.remove(lock_file_path)
         lock_process(lock_file_path)
 
