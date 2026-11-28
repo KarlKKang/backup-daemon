@@ -142,7 +142,15 @@ def run_backup() -> bool:
                 file_list=tmp_file_list.name,
                 exclude_list=tmp_exclude_list.name,
             )
-            subprocess.run_command(args, network_heavy=True)
+
+            def circuit_breaker(file_number: int, line: str) -> bool:
+                if file_number != 2:
+                    return False
+                return line.strip().startswith("error: ")
+
+            subprocess.run_command(
+                args, network_heavy=True, circuit_breaker=circuit_breaker
+            )
 
     if IS_DARWIN:
         snapshot_date = apfs.snapshot()
@@ -217,9 +225,14 @@ def run_check() -> bool:
     check_subset = get_runtime_state(RuntimeState.CHECK_SUBSET).split(" ")
     numerator = int(get_list_item(check_subset, 0) or 0)
     denominator = int(get_list_item(check_subset, 1) or 4)
+    data_subset = f"{numerator % denominator + 1}/{denominator}"
     update_last_long_task_run()
 
-    data_subset = f"{numerator % denominator + 1}/{denominator}"
+    def circuit_breaker(file_number: int, line: str) -> bool:
+        if file_number != 2:
+            return False
+        return line.strip().startswith("error for tree ")
+
     subprocess.run_command(
         [
             RESTIC_EXEC,
@@ -229,6 +242,7 @@ def run_check() -> bool:
             data_subset,
         ],
         network_heavy=True,
+        circuit_breaker=circuit_breaker,
     )
 
     set_runtime_state(RuntimeState.CHECK, current_week)

@@ -22,6 +22,7 @@ def run_command(
     stdout: Optional[list[str]] = None,
     stderr: Optional[list[str]] = None,
     network_heavy: bool = False,
+    circuit_breaker: Optional[callable[[int, str], bool]] = None, # The first argument is the file number (1 for stdout, 2 for stderr), the second argument is the line of output. Return True to trigger the circuit breaker.
 ) -> None:
     kwargs = {}
     if IS_WINDOWS:
@@ -53,13 +54,20 @@ def run_command(
         **kwargs,
     )
 
-    def print_output(pipe, file, output_list):
+    terminating = False  # To prevent repeatedly sending termination signals
+
+    def print_output(pipe, file, output_list, file_number):
+        nonlocal terminating
         try:
             for line in iter(pipe.readline, ""):
                 if output_list is None:
                     log(line, file=file)
                 else:
                     output_list.append(line)
+                if not terminating and circuit_breaker is not None and circuit_breaker(file_number, line):
+                    log("Circuit breaker triggered, terminating subprocess.", sys.stderr)
+                    terminating = True
+                    _killpg(_running_subprocess)
         finally:
             pipe.close()
 
@@ -67,32 +75,33 @@ def run_command(
     _subprocess_io_threads = [
         threading.Thread(
             target=print_output,
-            args=(_running_subprocess.stdout, sys.stdout, stdout),
+            args=(_running_subprocess.stdout, sys.stdout, stdout, 1),
         ),
         threading.Thread(
             target=print_output,
-            args=(_running_subprocess.stderr, sys.stderr, stderr),
+            args=(_running_subprocess.stderr, sys.stderr, stderr, 2),
         ),
     ]
     for t in _subprocess_io_threads:
         t.start()
 
-    network_limiting = False  # To prevent repeatedly sending termination signals
     while (rc := _running_subprocess.poll()) is None:
         if signal.stop.is_set():
-            # this will send a second termination signal for broadcasted signals (mostly relevant on Windows)
-            _killpg(_running_subprocess)
+            if not terminating:
+                # this will send a second termination signal for broadcasted signals (mostly relevant on Windows)
+                terminating = True
+                _killpg(_running_subprocess)
             raise signal.StopRequested()
-        if network_heavy and not network_limiting and should_limit_network_usage():
+        if not terminating and network_heavy and should_limit_network_usage():
             log(
                 "Killing network-heavy subprocess due to switching to network-limiting mode. Current network cost:",
                 sys.stderr,
             )
             log(get_network_cost(), sys.stderr)
-            network_limiting = True
             # Been thinking about suspending the process instead of killing it, but networking is not very amenable to
             # long suspensions. Moreover, suspension could cause the lock of the remote repository to be held for an extended period,
             # which could prevent other clients from accessing it.
+            terminating = True
             _killpg(_running_subprocess)
             # We should not raise an exception here because we want cleanup to proceed normally here, in comparison to
             # the stop request, where the cleanup is handled by the script cleanup routine.
