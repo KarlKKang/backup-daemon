@@ -4,7 +4,9 @@ import os
 
 def snapshot() -> str:
     stdout: list[str] = []
-    subprocess.run_command(["tmutil", "localsnapshot"], stdout=stdout)
+    subprocess.run_command(
+        ["tmutil", "localsnapshot"], stdout=stdout, ignore_shutdown=True
+    )
     prefix = "Created local snapshot with date: "
     for line in stdout:
         line = line.strip()
@@ -36,4 +38,5 @@ def delete_snapshot(snapshot_date: str) -> None:
             snapshot_date,
         ],
         stdout=[],
+        ignore_shutdown=True,
     )

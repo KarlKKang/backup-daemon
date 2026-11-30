@@ -13,8 +13,7 @@ __all__ = [
     "uninterruptible_wait",
 ]
 
-_running_subprocess: subprocess.Popen | None = None
-_subprocess_io_threads: list[threading.Thread] = []
+_running_subprocesses: dict[subprocess.Popen, list[threading.Thread]] = {}
 
 
 def run_command(
@@ -22,10 +21,21 @@ def run_command(
     stdout: Optional[list[str]] = None,
     stderr: Optional[list[str]] = None,
     network_heavy: bool = False,
-    circuit_breaker: Optional[
-        callable[[int, str], bool]
-    ] = None,  # The first argument is the file number (1 for stdout, 2 for stderr), the second argument is the line of output. Return True to trigger the circuit breaker.
+    circuit_breaker: Optional[callable[[int, str], bool]] = None,
+    ignore_shutdown: bool = False,
 ) -> None:
+    """
+    Run a subprocess command.
+
+    Args:
+        command (list[str]): The command to run.
+        stdout (Optional[list[str]]): A list to capture stdout lines. If None, lines are logged to the console.
+        stderr (Optional[list[str]]): A list to capture stderr lines. If None, lines are logged to the console.
+        network_heavy (bool): If True, the command is considered network heavy. If the network condition changed such that network usage should be limited, the command will be killed.
+        circuit_breaker (Optional[callable[[int, str], bool]]): A callable to trigger circuit breaker. The first argument is the file number (1 for stdout, 2 for stderr), the second argument is the line of output. Return True to trigger the circuit breaker.
+        ignore_shutdown (bool): If True, the subprocess will not be terminated on shutdown signals. Other termination conditions, such as network limits or circuit breaker triggers, may still kill the subprocess.
+    """
+
     kwargs = {}
     if IS_WINDOWS:
         # NOTE: a Windows process group is only a TARGETING mechanism for
@@ -46,8 +56,7 @@ def run_command(
         # Being a group leader also lets killpg() sweep up its descendants.
         kwargs["start_new_session"] = True
 
-    global _running_subprocess
-    _running_subprocess = subprocess.Popen(
+    p = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -55,6 +64,9 @@ def run_command(
         errors="replace",
         **kwargs,
     )
+    global _running_subprocesses
+    io_threads = []
+    _running_subprocesses[p] = io_threads
 
     circuit_breaker_triggered = False
 
@@ -72,27 +84,28 @@ def run_command(
         finally:
             pipe.close()
 
-    global _subprocess_io_threads
-    _subprocess_io_threads = [
+    io_threads.append(
         threading.Thread(
             target=print_output,
-            args=(_running_subprocess.stdout, sys.stdout, stdout, 1),
-        ),
+            args=(p.stdout, sys.stdout, stdout, 1),
+        )
+    )
+    io_threads.append(
         threading.Thread(
             target=print_output,
-            args=(_running_subprocess.stderr, sys.stderr, stderr, 2),
-        ),
-    ]
-    for t in _subprocess_io_threads:
+            args=(p.stderr, sys.stderr, stderr, 2),
+        )
+    )
+    for t in io_threads:
         t.start()
 
     terminating = False  # To prevent repeatedly sending termination signals
 
-    while (rc := _running_subprocess.poll()) is None:
-        if signal.stop.is_set():
+    while (rc := p.poll()) is None:
+        if not ignore_shutdown and signal.stop.is_set():
             if not terminating:
                 # this will send a second termination signal for broadcasted signals (mostly relevant on Windows)
-                _killpg(_running_subprocess)
+                _killpg(p)
             raise signal.StopRequested()
         if not terminating:
             if network_heavy and should_limit_network_usage():
@@ -105,18 +118,23 @@ def run_command(
                 # long suspensions. Moreover, suspension could cause the lock of the remote repository to be held for an extended period,
                 # which could prevent other clients from accessing it.
                 terminating = True
-                _killpg(_running_subprocess)
+                _killpg(p)
                 # We should not raise an exception here because we want cleanup to proceed normally here, in comparison to
                 # the stop request, where the cleanup is handled by the script cleanup routine.
             elif circuit_breaker_triggered:
                 log("Circuit breaker triggered, terminating subprocess.", sys.stderr)
                 terminating = True
-                _killpg(_running_subprocess)
-        signal.stop.wait(0.1)
-    _running_subprocess = None
-    for t in _subprocess_io_threads:
+                _killpg(p)
+        if ignore_shutdown:
+            try:
+                p.wait(0.1)
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            signal.stop.wait(0.1)
+    for t in io_threads:
         t.join()
-    _subprocess_io_threads = []
+    del _running_subprocesses[p]
     if rc != 0:
         raise subprocess.CalledProcessError(rc, command)
 
@@ -139,11 +157,10 @@ def _killpg(p: subprocess.Popen) -> None:
 
 
 def uninterruptible_wait() -> None:
-    global _running_subprocess
-    if _running_subprocess is not None:
-        _running_subprocess.wait()
-    _running_subprocess = None
-    global _subprocess_io_threads
-    for t in _subprocess_io_threads:
-        t.join()
-    _subprocess_io_threads = []
+    global _running_subprocesses
+    processes = list(_running_subprocesses.keys())
+    for p in processes:
+        p.wait()
+        for t in _running_subprocesses.get(p, []):
+            t.join()
+        del _running_subprocesses[p]
